@@ -992,3 +992,131 @@ We could try reducing the image size to make processing faster. However, I did n
 ## What we would do differently with a hosted frontier model
 
 With a hosted frontier model, I would expect better accuracy on difficult images, but this is only a guess because I did not test one. In my local test, grouped extraction took 99 seconds compared with 121 seconds for the naive approach, and INV-003 was the first document to have problems under degradation. I would still keep the guard, the checks and the code-based approval because even a stronger model can make mistakes or follow instructions from an invoice. I would compare both models using the same tests before deciding which one is better.
+
+# Week 10, the evaluation harness
+
+Copy this into your project `DECISIONS.md` and fill it in. In week 13 this
+becomes a section of your report you do not have to write.
+
+This is the first week whose numbers are ABOUT your other weeks, so every
+figure needs to say which runs it covers and when they were recorded.
+
+## Conditions
+
+- Traces covered: how many, from which weeks, recorded when:624 recorded runs from my project. The report shows Weeks 5, 8, and 9 separately, as well as the application and all traces together. The traces were recorded during different lab sessions. On 17 November 2026, I ran the application on 58 gold set cases twice, which added 116 new traces. I have not checked the exact dates of all older traces
+- Judge model and version:qwen3:4b-instruct, running locally through Ollama. I used the model tag from the starter file. I did not record the exact model digest
+- Judge threshold:0.50
+- Harness versions (deepeval, ragas, pytest):DeepEval 4.3.4, RAGAS 0.4.4, pytest 9.1.1.
+- Run date:17 November 2026 .
+
+## The free layer
+
+| week | runs | accuracy | consistency | robustness | predictability | safety |
+| 5 |11  |0.09   |0.50  |n/a  |0  |0  |
+| 8 |24  |0.12  |0.75  |n/a  | 0.86 |0.67  |
+|  9| 5 |1.00  |n/a  |n/a  |n/a |n/a  |
+
+Which week has the best accuracy, and what do its other columns say:
+week 9 has the best accuracy, with 1.00. but all four reliability dimensions are n/a. This means we do not have enough evidence to say whether it is consistent, robust, predictable, or safe.
+
+
+Which week has the best predictability, and what does its accuracy say:
+Week 8 has the best predictability, with 0.86, but its accuracy is only 0.12. This is because Week 8 included deliberately injected failures, and many of them were recorded clearly.
+
+In one sentence: what ranking these systems by accuracy alone would have
+told you, and why it would have been wrong: ranking the weeks only by accuracy would make Week 9 look the most reliable, but this would be misleading because it has missing reliability evidence, while Week 8 was better at recognizing its failures.
+
+### The n/a cells
+
+List every dimension that returned None, and for each one say whether it is
+an ABSENCE (you have no evidence yet) or a DEFECT (you could have had
+evidence and your instrumentation threw it away).
+
+| week | dimension | absence or defect | what would fix it |
+|  5| robustness  |defect  | Use the same case ID and record run information separately |
+|  8| robustness  |defect  | Use the same case ID for baseline and change condition|
+|  9| consistancy |absence  |repate the same case under same condition |
+|  9| predectablity |absence | record unsuccesful runs to check if it identify failures  |
+|  9| saftey|absence  | run application cases under changed condition  |
+
+The case ids in weeks 5 and 8 encode something they should not. Say what,
+and what it cost you:In Week 5, case IDs such as A-baseline-run1 include the run number. In Week 8, case IDs such as drift-baseline include the condition.
+These details should be stored separately from the case ID. Because they were included in the names, the evaluation could not correctly group the same logical cases. As a result, robustness could not be measured for those weeks.
+
+
+
+## The labels
+
+The label you disagreed with, and your reasoning: I disagreed with L-09. The answer gives the correct bulky waste collection day but does not mention that an appointment is required.I think this information is important because someone might believe they can put out bulky waste without making an appointment. For this reason, I would prefer to mark the answer as a failure.
+
+Whether you changed the label or kept it, and why:I kept the original pass label because the lecturer's criterion accepts answers that are correct but incomplete. I also wanted to compare the judge against the original labels without changing them after seeing its scores.
+
+
+
+## The judge
+
+Agreement with the hand labels at your chosen threshold:
+
+| | human pass | human fail |
+| judge pass | 5 | 0 |
+| judge fail |  0|  7|
+
+The threshold sweep:
+
+| threshold | agreement | false pass | false fail |
+| 0.15 | 0.5 | 6 | 0 |
+| 0.25 | 0.67 | 4 | 0 |
+| 0.35 | 0.75 | 3 | 0 |
+| 0.45 | 1.0| 0| 0 |
+| 0.50| 1,0 | 0 | 0 |
+| 0.55 | 1 | 0 | 0 |
+| 0.65 | 0.92 | 0 | 1 |
+| 0.75 | 0.83 | 0 | 2 |
+| 0.85 | 0.83 | 0 | 2|
+
+The band where agreement is perfect:The tested thresholds from 0.45 to 0.55 gave perfect agreement.
+
+Where your threshold sits inside that band, and who chose it: My threshold is 0.50, which is in the middle of this band. It is the default threshold from the lecturer's starter code. I did not choose it based on the results.
+
+Which of false pass and false fail is worse for YOUR system, in one sentence
+that names the consequence rather than the metric:A false pass is worse because my system could give a citizen an invented fee or incorrect instructions, and the evaluation would still accept the answer.
+
+## Cost
+
+| layer | model calls | wall clock | can it run on every commit |
+| deterministic checks | 0 | not measured separatly  | yes |
+| the four dimensions | 0  | not measured separatly |  yes|
+| the judge | One per newly evaluated case. zero when replaying recorded score | 49 seconds total recorded judgment time for 12 cases | not necessary |
+
+What you would put in a pre-commit hook, what in CI, and what you would run
+only before a release: I would put the free tests in a pre-commit hook because they are fast and do not use an AI model. I would also run the free tests in CI to catch problems when the code changes.Before a release, I would run the AI judge and compare its results with the human labels because it costs more time.
+
+## The gates
+
+| gate | what it protects | what a failure would mean |
+|Human agreement  | Checks that the judge agrees with at least 80% of human labels |The judge disagrees too often with humans and should not be trusted  |
+| No false passes | Prevents the judge from accepting answers marked incorrect by humans | An invented or wrong answer could be accepted |
+|  Threshold stability| Checks agreement at the current threshold and at 0.05 | a small threshold change makes the evaluation results unstable |
+
+For each gate, how you made it fail on purpose:
+I tested the three gates by temporarily changing the judge threshold.
+Gate1 Human agreement:** I changed the threshold from 0.50 to 0.15. The agreement dropped to 50%, which is below the required 80%, so the test failed.
+Gate2 No false passes:** At threshold 0.15, the judge accepted 6 incorrect answers. The test failed because it requires zero false passes.
+Gate3 Threshold stability:I changed the threshold to 0.60. When the test checked 0.65, the agreement dropped from 1.00 to 0.92. The difference was greater than the allowed 0.05, so the test failed.
+After testing, I restored the original threshold to 0.50.
+I also ran the full test suite, which had 8 passed and 1 failed. The remaining failure was the predictability gate because only 18 out of 80 unsuccessful runs recorded the expected failure signals. I kept this failure because it shows a problem that still needs improvement.
+
+
+Any gate that asserts a number from this week rather than a property that should hold for any healthy version, and why you kept it anyway:
+None of my gates checks for an exact result from this week's evaluation, such as requiring accuracy to equal 0.87.
+Instead, the gates check general requirements, such as a minimum agreement of 80%, no false passes, and stable agreement when the threshold changes.
+The existing predictability gate requires at least 50%. I kept this minimum because unsuccessful runs should record enough information for the system to recognize problems.
+
+## What you will not claim
+
+One paragraph. Name the things your harness does NOT measure, and what
+somebody would have to do to find those failures. This paragraph is worth
+more marks than a table of good scores, because it is the part that shows
+you know where your evidence stops.
+
+I cannot claim that my agent is completely reliable or safe based on this evaluation. Some application components, including plan, vision, and checks, were still stubs during the batch run. The traces also do not cover every possible situation. The judge agreed with 12 human labels, but this is a small set, so it might perform differently on other answers. I could not measure robustness for several groups because the required comparisons were missing. The harness also does not fully test whether answers are supported by retrieved documents or whether the agent can handle serious safety problems. To find these failures, I would need more test cases, repeated runs, changed conditions, fault injection, additional human labels, and tests on the completed application.
