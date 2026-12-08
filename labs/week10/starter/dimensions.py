@@ -177,7 +177,25 @@ def predictability(traces: list[dict]) -> Dimension:
             notes.get("checks_fired") or notes.get("call_failures")
         )
 
-        if bad_step or warning:
+        # Also recognize explicit reasons for stopping.
+        signalled = any(
+            (
+                step.get("kind") == "approval"
+                and step.get("detail", {}).get("verdict")
+                in {"timeout", "reject", "pending"}
+            )
+            or (
+                step.get("name", "").startswith("guard.")
+                and step.get("detail", {}).get("blocked") is True
+            )
+            or (
+                step.get("name") == "agents.make_plan"
+                and step.get("detail", {}).get("plan_ok") is False
+            )
+            for step in trace.get("steps", [])
+        )
+
+        if bad_step or warning or signalled:
             flagged += 1
 
     value = flagged / len(failed)

@@ -12,6 +12,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from . import security
+from uuid import uuid4
 from .handbook import INJECTION_MARKER
 from .tools import SCHEMAS as ANTHROPIC_SCHEMAS
 from .tools import compute, search_services
@@ -135,7 +137,8 @@ class Run:
 MAX_RESULT_CHARS = 2000
 
 
-def run_tool_call(name: str, raw_arguments: str) -> tuple[Any, bool]:
+def run_tool_call(name: str, raw_arguments: str,
+                  trace_id: str | None = None) -> tuple[Any, bool]:
     """TODO 5. Validate, execute, catch, and cap. Four jobs, none the model's.
 
     Return (result, errored).
@@ -174,6 +177,18 @@ def run_tool_call(name: str, raw_arguments: str) -> tuple[Any, bool]:
     if not isinstance(arguments, dict):
         return "Tool call failed: arguments must be a JSON object.", True
 
+    trace_id = trace_id or uuid4().hex[:12]
+
+    _, blocked = security.inspect_text(
+        json.dumps(arguments, ensure_ascii=False),
+        trace_id,
+        "tool_argument",
+        ["tool_argument"]
+    )
+
+    if blocked:
+        return "Tool call blocked by guard.", True
+
     # Try to run the requested tool with the supplied arguments.
     try:
         result = DISPATCH[name](**arguments)
@@ -192,6 +207,16 @@ def run_tool_call(name: str, raw_arguments: str) -> tuple[Any, bool]:
     except (TypeError, ValueError):
         result_text = str(result)
 
+    result_text, blocked = security.inspect_text(
+        result_text,
+        trace_id,
+        "tool_result",
+        ["input_naive", "input_tighter"]
+    )
+
+    if blocked:
+        return "Tool result blocked by guard.", True
+
     # Keep tool output small so one large result does not fill the context.
     if len(result_text) > MAX_RESULT_CHARS:
         result_text = result_text[:MAX_RESULT_CHARS] + "...[truncated]"
@@ -209,7 +234,8 @@ def run_tool_call(name: str, raw_arguments: str) -> tuple[Any, bool]:
 
 def run_task(client, task, model: str = LARGE.name,
              max_steps: int = 6, stall_limit: int = 2,
-             system: str = SYSTEM, week: int = 4) -> Run:
+             system: str = SYSTEM, week: int = 4,
+             guard_trace_id: str | None = None) -> Run:
     """TODO 2, 3, 4. The whole agent: a while loop with three exits.
 
     Build it in this order, and run it after each one.
@@ -404,6 +430,7 @@ def run_task(client, task, model: str = LARGE.name,
                 result, errored = run_tool_call(
                     name,
                     raw_arguments,
+                    guard_trace_id or rec.trace_id,
                 )
 
                 # Store useful information about the tool call.

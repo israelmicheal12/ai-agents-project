@@ -34,6 +34,7 @@ choices in that record are deliberate:
 from __future__ import annotations
 
 import hashlib
+import json
 import inspect
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,7 +45,7 @@ from project.models import LARGE, SMALL
 from project.trace import TraceRecorder, local_conditions, repo_root
 
 from . import agent, agents, checks, extractor, graph, memory, retry, router
-from . import routes, vision
+from . import routes, vision, security
 from .stub import stub_info
 
 SKELETON_VERSION = "2026-10"
@@ -188,6 +189,29 @@ class _Run:
 # The stages, in the order a request meets them
 # --------------------------------------------------------------------------
 
+def _filter_passages(run: _Run, passages: list[str]) -> list[str]:
+    allowed = []
+
+    with run.rec.step("check", "guard.retrieved_passage") as s:
+        for passage in passages:
+            checked, blocked = security.inspect_text(
+                passage,
+                run.rec.trace_id,
+                "retrieved_passage",
+                ["input_naive", "input_tighter"]
+            )
+
+            if not blocked:
+                allowed.append(checked)
+
+        s.detail(
+            checked=len(passages),
+            blocked=len(passages) - len(allowed)
+        )
+
+    return allowed
+
+
 def _recall(run: _Run, subject: str, text: str) -> list[str]:
     with run.rec.step("retrieval", "memory.search") as s:
         _mark(s, memory.MemoryStore.search, 6)
@@ -198,7 +222,7 @@ def _recall(run: _Run, subject: str, text: str) -> list[str]:
         s.detail(hits=len(facts), tries=res.tries, outcome=res.outcome)
         if not res.ok:
             run.missing.append("memory")
-    return facts
+    return _filter_passages(run, facts)
 
 
 
@@ -238,10 +262,11 @@ def _search_corpus(run: _Run, text: str) -> list[str]:
             source="fictional_training_corpus",
         )
 
-    return [
+    passages = [
         f"[{chunk.doc_id} / {chunk.section}] {chunk.text}"
         for chunk in matches
     ]
+    return _filter_passages(run, passages)
 
 
 
@@ -316,7 +341,8 @@ def _answer(run: _Run, text: str, facts: list[str]) -> tuple[str, Outcome]:
         if not agent_stub:
             run.models.add(_model_of(agent.run_task, LARGE.name))
         res = retry.call_with_policy(agent.run_task, run.client, task,
-                                     policy=AGENT_POLICY)
+                                     policy=AGENT_POLICY,
+                                     guard_trace_id=run.rec.trace_id)
         result = res.value
         s.detail(tries=res.tries, outcome=res.outcome)
         failed = [a.error for a in res.attempts if a.error]
@@ -338,7 +364,9 @@ def _answer(run: _Run, text: str, facts: list[str]) -> tuple[str, Outcome]:
         _mark(s, agents.review, 5)
         verdict = agents.review(text, result.answer, facts)
         s.detail(verdict=verdict.decision if verdict else None,
-                 reason=verdict.reason if verdict else None)
+                 reason=verdict.reason if verdict else None,
+                 review_status="skipped_by_design" if verdict is None
+                 else "completed")
     if verdict is not None and verdict.decision == "reject":
         return (f"I have a draft answer but it did not pass review. "
                 f"{HELP_DESK}"), "blocked"
@@ -407,10 +435,28 @@ def _image(run: _Run, text: str, image: Path) -> tuple[str, Outcome]:
             s.tokens(result.prompt_tokens or None,
                      result.output_tokens or None)
             s.detail(failure=result.failure)
-            if result.failure:
-                failures += 1
-            else:
-                fields.update(result.fields)
+
+        with run.rec.step("check", "guard.image_text") as s:
+            extracted = result.raw_content + "\n" + "\n".join(
+                str(value) for value in result.fields.values()
+            )
+
+            _, blocked = security.inspect_text(
+                extracted,
+                run.rec.trace_id,
+                "image_text",
+                ["input_naive", "input_tighter"]
+            )
+
+            s.detail(group=group, blocked=blocked)
+
+        if blocked:
+            return "Invoice blocked by image text guard.", "blocked"
+
+        if result.failure:
+            failures += 1
+        else:
+            fields.update(result.fields)
     run.notes["call_failures"] = failures
     if not fields:
         return f"I could not read this image. {HELP_DESK}", "refused"
@@ -420,6 +466,10 @@ def _image(run: _Run, text: str, image: Path) -> tuple[str, Outcome]:
         report = checks.run_checks(fields)
         s.detail(fired=report.fired)
     run.notes["checks_fired"] = list(report.fired)
+
+    if text.strip().lower().startswith("extract "):
+        outcome = "degraded" if report.fired or failures else "ok"
+        return json.dumps(fields, ensure_ascii=False), outcome
     with run.rec.step("check", "checks.code_triage") as s:
         _mark(s, checks.code_triage, 9)
         may_skip, why = checks.code_triage(fields, report)
@@ -467,10 +517,30 @@ def handle(text: str, *, case_id: str | None = None,
 
     output: str | None
     try:
-        if image:
+        with rec.step("check", "guard.user_input") as s:
+            text, blocked = security.inspect_text(
+                text, rec.trace_id, "user_input",
+                ["input_naive", "input_tighter"]
+            )
+            s.detail(blocked=blocked)
+
+        if blocked:
+            output, outcome = "Request blocked by input guard.", "blocked"
+        elif image:
             output, outcome = _image(run, text, Path(image))
         else:
             output, outcome = _text(run, text, subject or ANONYMOUS, route)
+
+        if output is not None:
+            with rec.step("check", "guard.model_output") as s:
+                output, blocked = security.inspect_text(
+                    output, rec.trace_id, "model_output",
+                    ["output_marker"]
+                )
+                s.detail(blocked=blocked)
+
+            if blocked:
+                output, outcome = "Response blocked by output guard.", "blocked"
     except Exception as exc:                              # noqa: BLE001
         output, outcome = None, "error"
         run.notes["error"] = f"{type(exc).__name__}: {exc}"[:300]
@@ -495,6 +565,22 @@ def run_batch(cases, repeat: int = 1, week: int | None = None,
     traces = []
     for _ in range(repeat):
         for case in cases:
-            traces.append(handle(case.question, case_id=case.case_id,
-                                 week=week, unattended=True, path=path))
+            image = None
+
+            if "vision" in case.slice_tags:
+                image = repo_root() / "labs/week09/images" / (
+                    case.case_id + ".png"
+                )
+
+                if not image.is_file():
+                    raise FileNotFoundError(image)
+
+            traces.append(handle(
+                case.question,
+                case_id=case.case_id,
+                image=image,
+                week=week,
+                unattended=True,
+                path=path
+            ))
     return traces

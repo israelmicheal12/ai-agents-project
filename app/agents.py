@@ -115,7 +115,10 @@ def validate_plan(plan: Plan) -> tuple[bool, list[str]]:
     return len(problems) == 0, problems
 
 
-@stub(week=5, does="not reviewed: returns None, never an approval")
 def review(question: str, answer: str,
            evidence: list[str]) -> Verdict | None:
+    """Intentionally omitted following the Week 5 design decision.
+
+    None means not reviewed, never approved.
+    """
     return None
